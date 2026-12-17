@@ -38,6 +38,8 @@ import sys
 import time
 import urllib.parse
 
+VERSAO = "2026.12.17-1"
+
 log = logging.getLogger("ixc-radius-sync")
 
 # Linhas gravadas por este script levam este prefixo nos nomes de grupo,
@@ -161,6 +163,10 @@ class Conversor:
         self.status_liberados = {x.strip().upper() for x in s.get("status_liberados", "A").split(",") if x.strip()}
         self.status_bloqueio = {x.strip().upper() for x in s.get("status_bloqueio", "CM,CA,FA").split(",") if x.strip()}
         self.pool_bloqueio = s.get("pool_bloqueio", "").strip()
+        # status_internet -> pool específico (ex.: AA = pool_aguardando_assinatura)
+        self.pool_por_status = ({k.strip().upper(): v.strip() for k, v in cfg["pool_por_status"].items() if v.strip()}
+                                if cfg.has_section("pool_por_status") else {})
+        self.bloqueio_manter_velocidade = s.getboolean("bloqueio_manter_velocidade", True)
         self.vincular_mac = s.getboolean("vincular_mac", False)
         self.exigir_contrato = s.getboolean("exigir_contrato", True)
         self.simultaneous_use = s.getboolean("enviar_simultaneous_use", False)
@@ -239,6 +245,7 @@ class Conversor:
 
         radcheck, radreply, radusergroup, radgroupreply = [], [], [], []
         grupos_usados = set()
+        pools_restricao = {}
         cont = {"exportados": 0, "bloqueados": 0, "ignorados_inativos": 0, "ignorados_outros": 0}
         vistos = set()
 
@@ -271,13 +278,18 @@ class Conversor:
                 cont["ignorados_outros"] += 1
                 continue
 
-            bloqueado = st in self.status_bloqueio
+            # Pool de restrição: primeiro o específico do status, depois o pool_bloqueio geral
+            pool_restricao = self.pool_por_status.get(st) if st else None
+            bloqueado = st in self.status_bloqueio or pool_restricao is not None
+            if bloqueado and not pool_restricao:
+                pool_restricao = self.pool_bloqueio
             if st is not None and not bloqueado and st not in self.status_liberados:
                 self.avisar(f"st_{st}", f"contrato com status_internet={st!r} (login não exportado)")
                 cont["ignorados_outros"] += 1
                 continue
-            if bloqueado and not self.pool_bloqueio:
-                cont["bloqueados"] += 1      # sem pool de aviso: simplesmente não autentica
+            if bloqueado and not pool_restricao:
+                cont["bloqueados"] += 1      # sem pool definido para esse status: não autentica
+                self.avisar(f"rec_{st}", f"contrato com status_internet={st!r} recusado (sem pool definido)")
                 continue
 
             vistos.add(login)
@@ -291,11 +303,21 @@ class Conversor:
             if self.vincular_mac and mac and flag(u.get("relacionar_mac_ao_login"), self.herdado["mac"]):
                 radcheck.append((login, "Calling-Station-Id", "==", mac))
 
+            plano = planos_por_id.get(str(u.get("id_grupo")))
+
             if bloqueado:
+                # Igual ao IXC: pool de restrição + velocidade do plano; sem IP fixo e sem IPv6
                 cont["bloqueados"] += 1
-                grupo = f"{PREFIXO_GRUPO}bloqueio"
+                grupo = f"{PREFIXO_GRUPO}restricao_{re.sub(r'[^A-Za-z0-9_-]', '_', pool_restricao)}"
                 radusergroup.append((login, grupo, 1))
                 grupos_usados.add(grupo)
+                pools_restricao[grupo] = pool_restricao
+                k = f"restrição status={st} -> pool {pool_restricao}"
+                self.estat[k] = self.estat.get(k, 0) + 1
+                if plano and self.bloqueio_manter_velocidade:
+                    gp = f"{PREFIXO_GRUPO}plano_{plano['id']}"
+                    radusergroup.append((login, gp, 2))
+                    grupos_usados.add(gp)
                 continue
 
             ip = valor(u.get("ip"))
@@ -335,7 +357,6 @@ class Conversor:
                     k = f"{campo_fixar}=S mas {campo} vazio (nada a enviar)"
                     self.estat[k] = self.estat.get(k, 0) + 1
 
-            plano = planos_por_id.get(str(u.get("id_grupo")))
             if plano:
                 grupo = f"{PREFIXO_GRUPO}plano_{plano['id']}"
                 radusergroup.append((login, grupo, 1))
@@ -348,10 +369,12 @@ class Conversor:
             nome, attrs = self.grupo_plano(p)
             if nome in grupos_usados:
                 radgroupreply.extend((nome, a, op, v) for a, op, v in attrs)
-        if f"{PREFIXO_GRUPO}bloqueio" in grupos_usados:
-            radgroupreply.append((f"{PREFIXO_GRUPO}bloqueio", "Framed-Pool", ":=", self.pool_bloqueio))
+        for grupo, pool in sorted(pools_restricao.items()):
+            radgroupreply.append((grupo, "Framed-Pool", ":=", pool))
+            # garante que o FreeRADIUS processe também o grupo do plano (velocidade)
+            radgroupreply.append((grupo, "Fall-Through", "=", "Yes"))
             if self.interim and self.interim != "0":
-                radgroupreply.append((f"{PREFIXO_GRUPO}bloqueio", "Acct-Interim-Interval", ":=", self.interim))
+                radgroupreply.append((grupo, "Acct-Interim-Interval", ":=", self.interim))
 
         return {"radcheck": radcheck, "radreply": radreply,
                 "radusergroup": radusergroup, "radgroupreply": radgroupreply}, cont
@@ -403,6 +426,7 @@ def gravar(conn, ph, estado):
 def main():
     ap = argparse.ArgumentParser(description="Sincroniza a base RADIUS do IXC para um FreeRADIUS local.")
     ap.add_argument("-c", "--config", default="/etc/ixc-radius-sync.conf")
+    ap.add_argument("--versao", action="version", version=f"ixc_radius_sync.py {VERSAO}")
     ap.add_argument("--simular", action="store_true", help="Baixa e converte, mas não grava no banco")
     ap.add_argument("--forcar", action="store_true", help="Ignora a trava de queda brusca de logins")
     ap.add_argument("--mostrar-login", metavar="LOGIN", help="Mostra os atributos gerados para um login")
@@ -411,7 +435,7 @@ def main():
     cfg = configparser.ConfigParser(interpolation=None)
     if not cfg.read(a.config, encoding="utf-8"):
         sys.exit(f"Arquivo de configuração não encontrado: {a.config}")
-    for sec in ("ixc", "mysql", "politica", "huawei", "seguranca", "pools"):
+    for sec in ("ixc", "mysql", "politica", "huawei", "seguranca", "pools", "pool_por_status"):
         if not cfg.has_section(sec):
             cfg.add_section(sec)
 
@@ -437,6 +461,7 @@ def main():
             log.error("não consegui acessar o banco local: %s — nada foi feito", e)
             return 3
 
+    log.info("ixc_radius_sync.py versão %s", VERSAO)
     i = cfg["ixc"]
     cli = IXCClient(i["host"], i["token"], verificar_ssl=not i.getboolean("ssl_inseguro", False),
                     ip_origem=i.get("ip_origem") or None, rp=i.getint("registros_por_pagina", 1000))
