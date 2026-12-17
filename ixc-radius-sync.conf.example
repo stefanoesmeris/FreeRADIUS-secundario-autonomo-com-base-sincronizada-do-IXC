@@ -2,29 +2,42 @@
 # Contém o token do IXC e a senha do banco: não deixe legível para outros usuários.
 
 [ixc]
-host = https://ixc.seuprovedor.com.br
+host = https://ixc.exemplo.com.br
 # "id_usuario:token" de um usuário de API SÓ PARA ISTO, com leitura em
 # radusuarios, radgrupos e cliente_contrato, liberado só para o IP deste servidor.
-token = 00:TROQUE_PELO_TOKEN
-# ip_origem = 192.168.1.1
+token = ID_USUARIO:TOKEN_DA_API
+# IP local de saída, só se a máquina tiver mais de um IP e for preciso forçar o
+# IP liberado no IXC:
+# ip_origem = 192.0.2.10
 # ssl_inseguro = false
 registros_por_pagina = 1000
 
 [mysql]
+# usuário com SELECT/INSERT/DELETE em radcheck, radreply, radusergroup e
+# radgroupreply (veja LEIAME.md, seção 3.2). Evite # ; e aspas na senha.
 host = localhost
 porta = 3306
 banco = radius
-usuario = ixcsync
-senha = TROQUE_PELA_SENHA
+usuario = USUARIO_DO_BANCO
+# (no LEIAME.md o usuário sugerido é ixcsync)
+senha = SENHA_DO_BANCO
 
 [politica]
-# status_internet do contrato (cliente_contrato) que autenticam normalmente
+# status_internet do contrato (cliente_contrato):
+#   A = ativo   AA = aguardando assinatura   CM/CA = bloqueio manual/automático
+#   FA = financeiro em atraso   D = desativado
+# Status fora das duas listas abaixo não são exportados (o script avisa quantos).
+# Status que autenticam normalmente (use "A,AA" se o IXC libera quem aguarda assinatura):
 status_liberados = A
 # status que autenticam no pool de bloqueio (se pool_bloqueio estiver definido)
 # ou são recusados (se pool_bloqueio estiver vazio)
 status_bloqueio = CM,CA,FA
-# nome do pool de aviso/redirecionamento configurado no NE8000 (vazio = recusar)
-pool_bloqueio =
+# Pool de bloqueio no NE8000 (o mesmo que o IXC envia) para os status de
+# status_bloqueio que não tiverem pool próprio na seção [pool_por_status].
+# Vazio = esses clientes são RECUSADOS pelo secundário.
+# Clientes em pool de restrição recebem a velocidade do plano, sem IP fixo e sem IPv6.
+pool_bloqueio = NOME_POOL_BLOQUEIO
+bloqueio_manter_velocidade = true
 # amarra o MAC ao login quando o IXC estiver com "relacionar MAC ao login" = S
 vincular_mac = false
 # Limita sessões simultâneas (login_simultaneo do IXC). Exige "sql" na seção
@@ -32,11 +45,34 @@ vincular_mac = false
 # abertas na base local podem barrar o cliente no próximo failover. Ligue só se
 # precisar; o padrão é deixar o controle para o NE8000.
 enviar_simultaneous_use = false
+# Intervalo de accounting enviado ao NE8000 (Acct-Interim-Interval), em segundos.
+# O IXC envia 1200. 0 = não enviar (o NE8000 usa o padrão do domínio).
+acct_interim_interval = 1200
+
+# --- IP fixo ---
+# Modelo padrão: o NE8000 atribui o IP pelo pool local do domínio; só clientes com
+# IP público contratado recebem Framed-IP-Address (o IP cadastrado no login).
+# Campos do login usam S (sim), N (não) ou H (herdar da configuração geral do IXC).
+#   herdado_fixar_ip = true  -> fixar_ip=H é tratado como "sim"
+herdado_fixar_ip = true
+# só envia Framed-IP-Address se o IP cadastrado for público (ignora 10/8, 172.16/12,
+# 192.168/16, 100.64/10...). Protege contra IP dinâmico gravado no cadastro.
+ip_fixo_somente_publico = true
+herdado_fixar_ipv6 = false
+herdado_relacionar_mac = false
+
+# --- Pool ---
+# false = nunca envia Framed-Pool (o NE8000 usa o pool do domínio). Se um dia
+# precisar, ligue e informe os nomes na seção [pools].
+enviar_framed_pool = false
+enviar_pool_com_ip_fixo = false
 # ignora logins cujo contrato não foi encontrado
 exigir_contrato = true
 
 [huawei]
 # Velocidade do plano em bits/s, a partir de radgrupos.upload / radgrupos.download.
+# O IXC converte em base 1024 ("800M" = 838860800 bps; o NE8000 mostra 838861 kbps).
+base_velocidade = 1024
 # Input = tráfego vindo do cliente (upload), Output = indo para o cliente (download).
 atributo_upload = Huawei-Input-Average-Rate
 atributo_download = Huawei-Output-Average-Rate
@@ -57,3 +93,20 @@ queda_maxima_percentual = 10
 arquivo_trava = /run/ixc-radius-sync.lock
 arquivo_status = /var/lib/ixc-radius-sync/ultimo_sucesso
 log = /var/log/ixc-radius-sync.log
+
+[pool_por_status]
+# Pool específico por status_internet do contrato. Um status listado aqui autentica
+# nesse pool (mesmo que não esteja em status_bloqueio). Confira no NE8000 qual pool
+# o IXC usa para cada status (display access-user username LOGIN verbose -> faixa de IP).
+# Troque pelos nomes dos pools configurados no seu BNG.
+CA = NOME_POOL_BLOQUEIO
+CM = NOME_POOL_BLOQUEIO
+AA = NOME_POOL_AGUARDANDO_ASSINATURA
+# FA = NOME_POOL_AVISO_ATRASO
+
+[pools]
+# Só usado com enviar_framed_pool = true.
+# O IXC guarda o pool como CÓDIGO (campo "pool radius" do login, ou id_pool do plano).
+# Informe aqui o nome do pool correspondente no NE8000, um por linha: codigo = nome
+# Códigos sem equivalência aqui NÃO geram Framed-Pool (a simulação avisa quais faltam).
+# 9 = NOME_DO_POOL
