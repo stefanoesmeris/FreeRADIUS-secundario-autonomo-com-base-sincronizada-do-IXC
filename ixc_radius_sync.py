@@ -38,7 +38,7 @@ import sys
 import time
 import urllib.parse
 
-VERSAO = "2026.12.17-1"
+VERSAO = "2026.12.17-2"
 
 log = logging.getLogger("ixc-radius-sync")
 
@@ -137,6 +137,28 @@ def velocidade_bps(valor, base=1024):
     return int(round(float(m.group(1)) * mult))
 
 
+def _mt(v):
+    """Campo de velocidade do IXC no formato do Mikrotik (texto como no IXC, vazio = 0)."""
+    t = str(v or "").strip().replace(" ", "")
+    return t if t else "0"
+
+
+def mikrotik_rate_limit(plano):
+    """Monta o Mikrotik-Rate-Limit igual ao IXC:
+    'up/down burst_up/burst_down th_up/th_down tempo_up/tempo_down  prioridade garantia_up/garantia_down'
+    Ex.: '275M/275M 0/0 0/0 0/0  1 0/0'"""
+    up, down = _mt(plano.get("upload")), _mt(plano.get("download"))
+    if up == "0" and down == "0":
+        return ""
+    g = plano.get
+    return (f"{up}/{down} "
+            f"{_mt(g('upload_busrt'))}/{_mt(g('download_busrt'))} "
+            f"{_mt(g('upload_busrt_th'))}/{_mt(g('download_busrt_th'))} "
+            f"{_mt(g('upload_busrt_time'))}/{_mt(g('download_busrt_time'))}  "
+            f"{str(g('prioridade') or '').strip() or '8'} "
+            f"{_mt(g('garantia_upload'))}/{_mt(g('garantia_download'))}")
+
+
 def sim(v):
     return str(v or "").strip().upper() == "S"
 
@@ -190,6 +212,10 @@ class Conversor:
         self.attr_down = h.get("atributo_download", "Huawei-Output-Average-Rate")
         self.attr_perfil = h.get("atributo_perfil", "Huawei-Qos-Profile-Name")
         self.extras_grupo = [l.strip() for l in h.get("atributos_extras", "").splitlines() if l.strip()]
+        m = cfg["mikrotik"]
+        self.mt_enviar = m.getboolean("enviar_rate_limit", True)
+        self.mt_attr = m.get("atributo_rate_limit", "Mikrotik-Rate-Limit")
+        self.wispr_enviar = m.getboolean("enviar_wispr", True)
         self.avisos = {}
 
     def avisar(self, chave, msg):
@@ -227,6 +253,18 @@ class Conversor:
                 attrs.append((self.attr_up, ":=", str(up)))
             if down:
                 attrs.append((self.attr_down, ":=", str(down)))
+        # Mikrotik: mesma string que o IXC monta (o NE8000 ignora; o Mikrotik ignora os Huawei)
+        if self.mt_enviar:
+            rl = mikrotik_rate_limit(plano)
+            if rl:
+                attrs.append((self.mt_attr, ":=", rl))
+        if self.wispr_enviar:
+            up = velocidade_bps(plano.get("upload"), self.base_vel)
+            down = velocidade_bps(plano.get("download"), self.base_vel)
+            if up:
+                attrs.append(("WISPr-Bandwidth-Max-Up", ":=", str(up)))
+            if down:
+                attrs.append(("WISPr-Bandwidth-Max-Down", ":=", str(down)))
         if self.interim and self.interim != "0":
             attrs.append(("Acct-Interim-Interval", ":=", self.interim))
         pool_plano = self.nome_pool(valor(plano.get("id_pool")), "radgrupos.id_pool") if self.enviar_pool else ""
@@ -435,7 +473,7 @@ def main():
     cfg = configparser.ConfigParser(interpolation=None)
     if not cfg.read(a.config, encoding="utf-8"):
         sys.exit(f"Arquivo de configuração não encontrado: {a.config}")
-    for sec in ("ixc", "mysql", "politica", "huawei", "seguranca", "pools", "pool_por_status"):
+    for sec in ("ixc", "mysql", "politica", "huawei", "mikrotik", "seguranca", "pools", "pool_por_status"):
         if not cfg.has_section(sec):
             cfg.add_section(sec)
 
