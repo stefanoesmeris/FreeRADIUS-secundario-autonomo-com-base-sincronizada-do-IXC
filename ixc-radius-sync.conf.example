@@ -1,0 +1,59 @@
+# /etc/ixc-radius-sync.conf  —  chmod 600, dono root
+# Contém o token do IXC e a senha do banco: não deixe legível para outros usuários.
+
+[ixc]
+host = https://ixc.seuprovedor.com.br
+# "id_usuario:token" de um usuário de API SÓ PARA ISTO, com leitura em
+# radusuarios, radgrupos e cliente_contrato, liberado só para o IP deste servidor.
+token = 00:TROQUE_PELO_TOKEN
+# ip_origem = 192.168.1.1
+# ssl_inseguro = false
+registros_por_pagina = 1000
+
+[mysql]
+host = localhost
+porta = 3306
+banco = radius
+usuario = ixcsync
+senha = TROQUE_PELA_SENHA
+
+[politica]
+# status_internet do contrato (cliente_contrato) que autenticam normalmente
+status_liberados = A
+# status que autenticam no pool de bloqueio (se pool_bloqueio estiver definido)
+# ou são recusados (se pool_bloqueio estiver vazio)
+status_bloqueio = CM,CA,FA
+# nome do pool de aviso/redirecionamento configurado no NE8000 (vazio = recusar)
+pool_bloqueio =
+# amarra o MAC ao login quando o IXC estiver com "relacionar MAC ao login" = S
+vincular_mac = false
+# Limita sessões simultâneas (login_simultaneo do IXC). Exige "sql" na seção
+# session do FreeRADIUS e radacct confiável no secundário: sessões que ficarem
+# abertas na base local podem barrar o cliente no próximo failover. Ligue só se
+# precisar; o padrão é deixar o controle para o NE8000.
+enviar_simultaneous_use = false
+# ignora logins cujo contrato não foi encontrado
+exigir_contrato = true
+
+[huawei]
+# Velocidade do plano em bits/s, a partir de radgrupos.upload / radgrupos.download.
+# Input = tráfego vindo do cliente (upload), Output = indo para o cliente (download).
+atributo_upload = Huawei-Input-Average-Rate
+atributo_download = Huawei-Output-Average-Rate
+# Se o plano tiver usa_perfil_huawei=S e nome_perfil_router_huawei preenchido,
+# envia o nome do perfil em vez das taxas:
+usar_nome_perfil_quando_definido = true
+atributo_perfil = Huawei-Qos-Profile-Name
+# Atributos adicionais enviados a TODOS os planos (um por linha), ex.:
+# atributos_extras =
+#     Huawei-Input-Peak-Rate := 0
+atributos_extras =
+
+[seguranca]
+# não grava se gerar menos logins que isto (protege contra resposta vazia)
+minimo_logins = 1000
+# não grava se o número de logins cair mais que isto em relação à base local
+queda_maxima_percentual = 10
+arquivo_trava = /run/ixc-radius-sync.lock
+arquivo_status = /var/lib/ixc-radius-sync/ultimo_sucesso
+log = /var/log/ixc-radius-sync.log
