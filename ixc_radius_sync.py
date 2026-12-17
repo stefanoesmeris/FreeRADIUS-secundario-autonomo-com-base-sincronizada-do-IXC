@@ -27,6 +27,7 @@ import argparse
 import base64
 import configparser
 import fcntl
+import ipaddress
 import http.client
 import json
 import logging
@@ -120,20 +121,38 @@ class IXCClient:
 # --------------------------------------------------------------------------
 # Conversão IXC -> FreeRADIUS
 # --------------------------------------------------------------------------
-def velocidade_bps(valor):
-    """'1200M' -> 1200000000 ; '512K' -> 512000 ; '1G' -> 1e9 ; '' -> None."""
+def velocidade_bps(valor, base=1024):
+    """Converte a velocidade do plano do IXC em bits/s.
+    O IXC usa base 1024: '800M' -> 800*1024*1024 = 838860800 (NE8000 mostra 838861 kbps).
+    Sem sufixo = kbps. '' -> None."""
     v = str(valor or "").strip().upper().replace(" ", "").replace(",", ".")
     if not v:
         return None
     m = re.fullmatch(r"(\d+(?:\.\d+)?)([KMG]?)(?:BPS|B)?", v)
     if not m:
         return None
-    mult = {"": 1000, "K": 1000, "M": 1000 ** 2, "G": 1000 ** 3}[m.group(2)]  # sem sufixo = kbps
-    return int(float(m.group(1)) * mult)
+    mult = {"": base, "K": base, "M": base ** 2, "G": base ** 3}[m.group(2)]
+    return int(round(float(m.group(1)) * mult))
 
 
 def sim(v):
     return str(v or "").strip().upper() == "S"
+
+
+def flag(v, herdado):
+    """S = sim, N = não, H = herdar da configuração geral (valor de 'herdado')."""
+    t = str(v or "").strip().upper()
+    if t == "S":
+        return True
+    if t == "H":
+        return herdado
+    return False
+
+
+def valor(v):
+    """Texto do campo, tratando os 'vazios' do IXC ('', '0', '0.0.0.0') como vazio."""
+    t = str(v or "").strip()
+    return "" if t in ("0", "0.0.0.0", "::", "NULL") else t
 
 
 class Conversor:
@@ -145,8 +164,22 @@ class Conversor:
         self.vincular_mac = s.getboolean("vincular_mac", False)
         self.exigir_contrato = s.getboolean("exigir_contrato", True)
         self.simultaneous_use = s.getboolean("enviar_simultaneous_use", False)
+        # Como tratar o valor "H" (herdar da configuração geral do IXC) nos campos S/N/H
+        self.herdado = {
+            "ip": s.getboolean("herdado_fixar_ip", True),
+            "ipv6": s.getboolean("herdado_fixar_ipv6", False),
+            "mac": s.getboolean("herdado_relacionar_mac", False),
+        }
+        self.pool_com_ip_fixo = s.getboolean("enviar_pool_com_ip_fixo", False)
+        self.enviar_pool = s.getboolean("enviar_framed_pool", False)
+        self.ip_somente_publico = s.getboolean("ip_fixo_somente_publico", True)
+        # Código do pool no IXC (pool_radius / radgrupos.id_pool) -> nome do pool no NE8000
+        self.mapa_pools = dict(cfg["pools"]) if cfg.has_section("pools") else {}
+        self.estat = {}
+        self.interim = s.get("acct_interim_interval", "1200").strip()
         h = cfg["huawei"]
         self.usar_perfil_nome = h.getboolean("usar_nome_perfil_quando_definido", True)
+        self.base_vel = h.getint("base_velocidade", 1024)
         self.attr_up = h.get("atributo_upload", "Huawei-Input-Average-Rate")
         self.attr_down = h.get("atributo_download", "Huawei-Output-Average-Rate")
         self.attr_perfil = h.get("atributo_perfil", "Huawei-Qos-Profile-Name")
@@ -156,6 +189,21 @@ class Conversor:
     def avisar(self, chave, msg):
         self.avisos.setdefault(chave, [0, msg])[0] += 1
 
+    def nome_pool(self, codigo, origem):
+        """Converte o código do pool do IXC no nome usado no NE8000 (seção [pools]).
+        Código numérico sem equivalência: não envia pool e avisa."""
+        if not codigo:
+            return ""
+        k = f"{origem}={codigo}"
+        self.estat[k] = self.estat.get(k, 0) + 1
+        if codigo in self.mapa_pools:
+            return self.mapa_pools[codigo].strip()
+        if codigo.isdigit():
+            self.avisar(f"pool_{origem}_{codigo}",
+                        f"{origem}={codigo} sem nome na seção [pools] (Framed-Pool não enviado)")
+            return ""
+        return codigo   # já é um nome
+
     def grupo_plano(self, plano):
         """Atributos de resposta de um plano (radgroupreply)."""
         nome = f"{PREFIXO_GRUPO}plano_{plano['id']}"
@@ -164,7 +212,8 @@ class Conversor:
         if self.usar_perfil_nome and sim(plano.get("usa_perfil_huawei")) and perfil:
             attrs.append((self.attr_perfil, ":=", perfil))
         else:
-            up, down = velocidade_bps(plano.get("upload")), velocidade_bps(plano.get("download"))
+            up = velocidade_bps(plano.get("upload"), self.base_vel)
+            down = velocidade_bps(plano.get("download"), self.base_vel)
             if up is None or down is None:
                 self.avisar(f"vel_{plano['id']}", f"plano {plano['id']} ({plano.get('grupo')}): "
                             f"velocidade não reconhecida up={plano.get('upload')!r} down={plano.get('download')!r}")
@@ -172,6 +221,12 @@ class Conversor:
                 attrs.append((self.attr_up, ":=", str(up)))
             if down:
                 attrs.append((self.attr_down, ":=", str(down)))
+        if self.interim and self.interim != "0":
+            attrs.append(("Acct-Interim-Interval", ":=", self.interim))
+        pool_plano = self.nome_pool(valor(plano.get("id_pool")), "radgrupos.id_pool") if self.enviar_pool else ""
+        if pool_plano:
+            # "=" só adiciona se o login não tiver pool próprio (o do login tem prioridade)
+            attrs.append(("Framed-Pool", "=", pool_plano))
         for linha in self.extras_grupo:
             m = re.fullmatch(r"([\w-]+)\s*(:=|=|\+=)\s*(.+)", linha)
             if m:
@@ -232,8 +287,8 @@ class Conversor:
             if self.simultaneous_use and sim_uso.isdigit() and int(sim_uso) > 0:
                 radcheck.append((login, "Simultaneous-Use", ":=", sim_uso))
 
-            mac = str(u.get("mac") or "").strip()
-            if self.vincular_mac and mac and sim(u.get("relacionar_mac_ao_login")):
+            mac = valor(u.get("mac"))
+            if self.vincular_mac and mac and flag(u.get("relacionar_mac_ao_login"), self.herdado["mac"]):
                 radcheck.append((login, "Calling-Station-Id", "==", mac))
 
             if bloqueado:
@@ -243,15 +298,42 @@ class Conversor:
                 grupos_usados.add(grupo)
                 continue
 
-            ip = str(u.get("ip") or "").strip()
-            if ip and sim(u.get("fixar_ip")):
+            ip = valor(u.get("ip"))
+            ip_fixo = False
+            if ip:
+                fx = str(u.get("fixar_ip") or "").strip().upper() or "?"
+                try:
+                    publico = ipaddress.ip_address(ip).is_global
+                except ValueError:
+                    publico = None
+                tipo = "público" if publico else ("privado/CGNAT" if publico is False else "inválido")
+                k = f"IP cadastrado {tipo}, fixar_ip={fx}"
+                self.estat[k] = self.estat.get(k, 0) + 1
+                ip_fixo = (publico is not None
+                           and flag(u.get("fixar_ip"), self.herdado["ip"])
+                           and (publico or not self.ip_somente_publico))
+                if publico is None:
+                    self.avisar("ip_inv", "logins com IP inválido no cadastro (IP não enviado)")
+            if ip_fixo:
                 radreply.append((login, "Framed-IP-Address", ":=", ip))
-            pool = str(u.get("pool_radius") or "").strip()
-            if pool:
-                radreply.append((login, "Framed-Pool", ":=", pool))
-            pd = str(u.get("pd_ipv6") or u.get("framed_pd_ipv6") or "").strip()
-            if pd and (sim(u.get("fixar_ipv6")) or sim(u.get("framed_fixar_ipv6"))):
-                radreply.append((login, "Delegated-IPv6-Prefix", ":=", pd))
+            if self.enviar_pool:
+                pool = self.nome_pool(valor(u.get("pool_radius")), "pool_radius")
+                if pool and (self.pool_com_ip_fixo or not ip_fixo):
+                    radreply.append((login, "Framed-Pool", ":=", pool))
+            # IPv6: PD (prefixo da LAN) -> Delegated-IPv6-Prefix ; Framed (WAN) -> Framed-IPv6-Prefix
+            for campo, campo_fixar, atributo in (
+                    ("pd_ipv6", "fixar_ipv6", "Delegated-IPv6-Prefix"),
+                    ("framed_pd_ipv6", "framed_fixar_ipv6", "Framed-IPv6-Prefix")):
+                pfx = valor(u.get(campo))
+                fx6 = str(u.get(campo_fixar) or "").strip().upper() or "?"
+                if pfx:
+                    k = f"{campo} preenchido, {campo_fixar}={fx6}"
+                    self.estat[k] = self.estat.get(k, 0) + 1
+                    if flag(u.get(campo_fixar), self.herdado["ipv6"]):
+                        radreply.append((login, atributo, ":=", pfx))
+                elif fx6 == "S":
+                    k = f"{campo_fixar}=S mas {campo} vazio (nada a enviar)"
+                    self.estat[k] = self.estat.get(k, 0) + 1
 
             plano = planos_por_id.get(str(u.get("id_grupo")))
             if plano:
@@ -268,6 +350,8 @@ class Conversor:
                 radgroupreply.extend((nome, a, op, v) for a, op, v in attrs)
         if f"{PREFIXO_GRUPO}bloqueio" in grupos_usados:
             radgroupreply.append((f"{PREFIXO_GRUPO}bloqueio", "Framed-Pool", ":=", self.pool_bloqueio))
+            if self.interim and self.interim != "0":
+                radgroupreply.append((f"{PREFIXO_GRUPO}bloqueio", "Acct-Interim-Interval", ":=", self.interim))
 
         return {"radcheck": radcheck, "radreply": radreply,
                 "radusergroup": radusergroup, "radgroupreply": radgroupreply}, cont
@@ -327,7 +411,7 @@ def main():
     cfg = configparser.ConfigParser(interpolation=None)
     if not cfg.read(a.config, encoding="utf-8"):
         sys.exit(f"Arquivo de configuração não encontrado: {a.config}")
-    for sec in ("ixc", "mysql", "politica", "huawei", "seguranca"):
+    for sec in ("ixc", "mysql", "politica", "huawei", "seguranca", "pools"):
         if not cfg.has_section(sec):
             cfg.add_section(sec)
 
@@ -373,6 +457,8 @@ def main():
              "%(ignorados_inativos)d inativos, %(ignorados_outros)d ignorados" % cont)
     for n, msg in conv.avisos.values():
         log.warning("%s: %d", msg, n)
+    for k in sorted(conv.estat):
+        log.info("estatística (logins liberados): %s: %d", k, conv.estat[k])
 
     if a.mostrar_login:
         alvo = a.mostrar_login
