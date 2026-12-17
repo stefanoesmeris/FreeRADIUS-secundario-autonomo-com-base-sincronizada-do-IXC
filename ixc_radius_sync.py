@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""
+ixc_radius_sync.py — Sincroniza a base RADIUS do IXC Provedor para um FreeRADIUS
+secundário autônomo (MariaDB/MySQL, schema padrão do FreeRADIUS 3.x).
+
+O que ele faz, a cada execução:
+  1. Baixa pela API do IXC: logins (radusuarios), planos (radgrupos) e
+     status dos contratos (cliente_contrato).
+  2. Monta o estado desejado das tabelas radcheck, radreply, radusergroup e
+     radgroupreply (atributos Huawei para o NE8000).
+  3. Confere travas de segurança (queda brusca no número de logins, etc.).
+  4. Substitui o conteúdo dessas tabelas numa ÚNICA transação: o FreeRADIUS
+     continua vendo a base antiga até o COMMIT, e se algo falhar nada muda.
+
+Se o IXC estiver fora do ar, o script só registra o erro e sai com código 1:
+a base local fica intacta e o FreeRADIUS continua autenticando com ela.
+
+Uso:
+  python3 ixc_radius_sync.py -c /etc/ixc-radius-sync.conf            # sincroniza
+  python3 ixc_radius_sync.py -c /etc/ixc-radius-sync.conf --simular  # só mostra o que faria
+  python3 ixc_radius_sync.py -c ... --mostrar-login fulano           # atributos de um login
+
+Dependência no Debian 13:  apt install python3-pymysql
+"""
+
+import argparse
+import base64
+import configparser
+import fcntl
+import http.client
+import json
+import logging
+import os
+import re
+import ssl
+import sys
+import time
+import urllib.parse
+
+log = logging.getLogger("ixc-radius-sync")
+
+# Linhas gravadas por este script levam este prefixo nos nomes de grupo,
+# para não misturar com grupos criados à mão no FreeRADIUS.
+PREFIXO_GRUPO = "ixc_"
+
+
+# --------------------------------------------------------------------------
+# Cliente da API IXC (somente leitura)
+# --------------------------------------------------------------------------
+class IXCErro(Exception):
+    pass
+
+
+class IXCClient:
+    def __init__(self, host, token, verificar_ssl=True, timeout=120, ip_origem=None, rp=1000):
+        host = host.rstrip("/")
+        if not host.startswith(("http://", "https://")):
+            host = "https://" + host
+        u = urllib.parse.urlparse(host + "/webservice/v1")
+        self.https, self.netloc, self.prefixo = u.scheme == "https", u.netloc, u.path
+        self.headers = {
+            "Authorization": "Basic " + base64.b64encode(token.encode()).decode(),
+            "Content-Type": "application/json",
+            "ixcsoft": "listar",
+        }
+        self.timeout, self.ip_origem, self.rp = timeout, ip_origem, rp
+        self.ctx = ssl.create_default_context() if verificar_ssl else ssl._create_unverified_context()
+
+    def _post(self, tabela, corpo):
+        origem = (self.ip_origem, 0) if self.ip_origem else None
+        try:
+            if self.https:
+                conn = http.client.HTTPSConnection(self.netloc, timeout=self.timeout,
+                                                   context=self.ctx, source_address=origem)
+            else:
+                conn = http.client.HTTPConnection(self.netloc, timeout=self.timeout, source_address=origem)
+            conn.request("POST", f"{self.prefixo}/{tabela}", body=json.dumps(corpo).encode(),
+                         headers=self.headers)
+            r = conn.getresponse()
+            texto = r.read().decode("utf-8", errors="replace")
+            conn.close()
+        except OSError as e:
+            raise IXCErro(f"falha de conexão com o IXC: {e}") from None
+        try:
+            texto = texto.encode("latin-1").decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            pass
+        if r.status >= 400:
+            raise IXCErro(f"HTTP {r.status} em {tabela}: {texto[:200]}")
+        try:
+            dados = json.loads(texto)
+        except json.JSONDecodeError:
+            limpo = re.sub(r"<[^>]+>", "", texto).strip()
+            raise IXCErro(f"resposta inválida em {tabela}: {limpo[:200]}") from None
+        if isinstance(dados, dict) and dados.get("type") == "error":
+            raise IXCErro(f"erro da API em {tabela}: {dados.get('message')}")
+        return dados
+
+    def listar_tudo(self, tabela):
+        """Baixa a tabela inteira. Falha (exceção) se não conseguir TODAS as páginas."""
+        registros, pagina, total = [], 1, None
+        while True:
+            dados = self._post(tabela, {
+                "qtype": f"{tabela}.id", "query": "0", "oper": ">",
+                "page": str(pagina), "rp": str(self.rp),
+                "sortname": f"{tabela}.id", "sortorder": "asc",
+            })
+            lote = dados.get("registros") or []
+            if total is None:
+                total = int(dados.get("total") or 0)
+            registros.extend(lote)
+            if not lote or len(registros) >= total:
+                break
+            pagina += 1
+        if len(registros) < total:
+            raise IXCErro(f"{tabela}: recebi {len(registros)} de {total} registros (resposta incompleta)")
+        return registros
+
+
+# --------------------------------------------------------------------------
+# Conversão IXC -> FreeRADIUS
+# --------------------------------------------------------------------------
+def velocidade_bps(valor):
+    """'1200M' -> 1200000000 ; '512K' -> 512000 ; '1G' -> 1e9 ; '' -> None."""
+    v = str(valor or "").strip().upper().replace(" ", "").replace(",", ".")
+    if not v:
+        return None
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([KMG]?)(?:BPS|B)?", v)
+    if not m:
+        return None
+    mult = {"": 1000, "K": 1000, "M": 1000 ** 2, "G": 1000 ** 3}[m.group(2)]  # sem sufixo = kbps
+    return int(float(m.group(1)) * mult)
+
+
+def sim(v):
+    return str(v or "").strip().upper() == "S"
+
+
+class Conversor:
+    def __init__(self, cfg):
+        s = cfg["politica"]
+        self.status_liberados = {x.strip().upper() for x in s.get("status_liberados", "A").split(",") if x.strip()}
+        self.status_bloqueio = {x.strip().upper() for x in s.get("status_bloqueio", "CM,CA,FA").split(",") if x.strip()}
+        self.pool_bloqueio = s.get("pool_bloqueio", "").strip()
+        self.vincular_mac = s.getboolean("vincular_mac", False)
+        self.exigir_contrato = s.getboolean("exigir_contrato", True)
+        self.simultaneous_use = s.getboolean("enviar_simultaneous_use", False)
+        h = cfg["huawei"]
+        self.usar_perfil_nome = h.getboolean("usar_nome_perfil_quando_definido", True)
+        self.attr_up = h.get("atributo_upload", "Huawei-Input-Average-Rate")
+        self.attr_down = h.get("atributo_download", "Huawei-Output-Average-Rate")
+        self.attr_perfil = h.get("atributo_perfil", "Huawei-Qos-Profile-Name")
+        self.extras_grupo = [l.strip() for l in h.get("atributos_extras", "").splitlines() if l.strip()]
+        self.avisos = {}
+
+    def avisar(self, chave, msg):
+        self.avisos.setdefault(chave, [0, msg])[0] += 1
+
+    def grupo_plano(self, plano):
+        """Atributos de resposta de um plano (radgroupreply)."""
+        nome = f"{PREFIXO_GRUPO}plano_{plano['id']}"
+        attrs = []
+        perfil = str(plano.get("nome_perfil_router_huawei") or "").strip()
+        if self.usar_perfil_nome and sim(plano.get("usa_perfil_huawei")) and perfil:
+            attrs.append((self.attr_perfil, ":=", perfil))
+        else:
+            up, down = velocidade_bps(plano.get("upload")), velocidade_bps(plano.get("download"))
+            if up is None or down is None:
+                self.avisar(f"vel_{plano['id']}", f"plano {plano['id']} ({plano.get('grupo')}): "
+                            f"velocidade não reconhecida up={plano.get('upload')!r} down={plano.get('download')!r}")
+            if up:
+                attrs.append((self.attr_up, ":=", str(up)))
+            if down:
+                attrs.append((self.attr_down, ":=", str(down)))
+        for linha in self.extras_grupo:
+            m = re.fullmatch(r"([\w-]+)\s*(:=|=|\+=)\s*(.+)", linha)
+            if m:
+                attrs.append((m.group(1), m.group(2), m.group(3).strip().strip('"')))
+        return nome, attrs
+
+    def montar(self, logins, planos, contratos):
+        planos_por_id = {str(p["id"]): p for p in planos}
+        status_contrato = {str(c["id"]): str(c.get("status_internet") or "").strip().upper() for c in contratos}
+
+        radcheck, radreply, radusergroup, radgroupreply = [], [], [], []
+        grupos_usados = set()
+        cont = {"exportados": 0, "bloqueados": 0, "ignorados_inativos": 0, "ignorados_outros": 0}
+        vistos = set()
+
+        for u in logins:
+            login = str(u.get("login") or "").strip()
+            senha = str(u.get("senha") or "")
+            if not login:
+                cont["ignorados_outros"] += 1
+                continue
+            if login in vistos:
+                self.avisar("dup", "logins duplicados no IXC (mantido o primeiro)")
+                cont["ignorados_outros"] += 1
+                continue
+            if not sim(u.get("ativo")):
+                cont["ignorados_inativos"] += 1
+                continue
+            if str(u.get("autenticacao") or "L").upper() != "L":
+                self.avisar(f"aut_{u.get('autenticacao')}",
+                            f"tipo de autenticação {u.get('autenticacao')!r} não tratado (login ignorado)")
+                cont["ignorados_outros"] += 1
+                continue
+            if sim(u.get("senha_md5")):
+                self.avisar("md5", "logins com senha_md5=S ignorados (só a senha em texto é suportada)")
+                cont["ignorados_outros"] += 1
+                continue
+
+            st = status_contrato.get(str(u.get("id_contrato")))
+            if st is None and self.exigir_contrato:
+                self.avisar("sem_contrato", "logins sem contrato encontrado (ignorados)")
+                cont["ignorados_outros"] += 1
+                continue
+
+            bloqueado = st in self.status_bloqueio
+            if st is not None and not bloqueado and st not in self.status_liberados:
+                self.avisar(f"st_{st}", f"contrato com status_internet={st!r} (login não exportado)")
+                cont["ignorados_outros"] += 1
+                continue
+            if bloqueado and not self.pool_bloqueio:
+                cont["bloqueados"] += 1      # sem pool de aviso: simplesmente não autentica
+                continue
+
+            vistos.add(login)
+            radcheck.append((login, "Cleartext-Password", ":=", senha))
+
+            sim_uso = str(u.get("login_simultaneo") or "").strip()
+            if self.simultaneous_use and sim_uso.isdigit() and int(sim_uso) > 0:
+                radcheck.append((login, "Simultaneous-Use", ":=", sim_uso))
+
+            mac = str(u.get("mac") or "").strip()
+            if self.vincular_mac and mac and sim(u.get("relacionar_mac_ao_login")):
+                radcheck.append((login, "Calling-Station-Id", "==", mac))
+
+            if bloqueado:
+                cont["bloqueados"] += 1
+                grupo = f"{PREFIXO_GRUPO}bloqueio"
+                radusergroup.append((login, grupo, 1))
+                grupos_usados.add(grupo)
+                continue
+
+            ip = str(u.get("ip") or "").strip()
+            if ip and sim(u.get("fixar_ip")):
+                radreply.append((login, "Framed-IP-Address", ":=", ip))
+            pool = str(u.get("pool_radius") or "").strip()
+            if pool:
+                radreply.append((login, "Framed-Pool", ":=", pool))
+            pd = str(u.get("pd_ipv6") or u.get("framed_pd_ipv6") or "").strip()
+            if pd and (sim(u.get("fixar_ipv6")) or sim(u.get("framed_fixar_ipv6"))):
+                radreply.append((login, "Delegated-IPv6-Prefix", ":=", pd))
+
+            plano = planos_por_id.get(str(u.get("id_grupo")))
+            if plano:
+                grupo = f"{PREFIXO_GRUPO}plano_{plano['id']}"
+                radusergroup.append((login, grupo, 1))
+                grupos_usados.add(grupo)
+            else:
+                self.avisar("sem_plano", "logins sem plano (radgrupos) encontrado: autenticam sem limite de velocidade")
+            cont["exportados"] += 1
+
+        for p in planos:
+            nome, attrs = self.grupo_plano(p)
+            if nome in grupos_usados:
+                radgroupreply.extend((nome, a, op, v) for a, op, v in attrs)
+        if f"{PREFIXO_GRUPO}bloqueio" in grupos_usados:
+            radgroupreply.append((f"{PREFIXO_GRUPO}bloqueio", "Framed-Pool", ":=", self.pool_bloqueio))
+
+        return {"radcheck": radcheck, "radreply": radreply,
+                "radusergroup": radusergroup, "radgroupreply": radgroupreply}, cont
+
+
+# --------------------------------------------------------------------------
+# Banco local
+# --------------------------------------------------------------------------
+def conectar_mysql(cfg):
+    import pymysql  # apt install python3-pymysql
+    d = cfg["mysql"]
+    return pymysql.connect(host=d.get("host", "localhost"), port=d.getint("porta", 3306),
+                           user=d["usuario"], password=d["senha"], database=d.get("banco", "radius"),
+                           charset="utf8mb4", autocommit=False), "%s"
+
+
+def contar_logins_atuais(conn):
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(DISTINCT username) FROM radcheck WHERE attribute='Cleartext-Password'")
+    return int(cur.fetchone()[0])
+
+
+def gravar(conn, ph, estado):
+    """Troca todo o conteúdo gerado pelo IXC numa transação única."""
+    cur = conn.cursor()
+    try:
+        # radcheck e radreply pertencem inteiramente a este script (não cadastre usuários
+        # à mão nelas). Em radusergroup/radgroupreply só mexe nos grupos com prefixo ixc_.
+        cur.execute("DELETE FROM radreply")
+        cur.execute("DELETE FROM radcheck")
+        n = len(PREFIXO_GRUPO)
+        cur.execute(f"DELETE FROM radusergroup WHERE SUBSTR(groupname, 1, {n}) = {ph}", (PREFIXO_GRUPO,))
+        cur.execute(f"DELETE FROM radgroupreply WHERE SUBSTR(groupname, 1, {n}) = {ph}", (PREFIXO_GRUPO,))
+        cur.executemany(f"INSERT INTO radcheck (username, attribute, op, value) VALUES ({ph},{ph},{ph},{ph})",
+                        estado["radcheck"])
+        cur.executemany(f"INSERT INTO radreply (username, attribute, op, value) VALUES ({ph},{ph},{ph},{ph})",
+                        estado["radreply"])
+        cur.executemany(f"INSERT INTO radusergroup (username, groupname, priority) VALUES ({ph},{ph},{ph})",
+                        estado["radusergroup"])
+        cur.executemany(f"INSERT INTO radgroupreply (groupname, attribute, op, value) VALUES ({ph},{ph},{ph},{ph})",
+                        estado["radgroupreply"])
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+# --------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser(description="Sincroniza a base RADIUS do IXC para um FreeRADIUS local.")
+    ap.add_argument("-c", "--config", default="/etc/ixc-radius-sync.conf")
+    ap.add_argument("--simular", action="store_true", help="Baixa e converte, mas não grava no banco")
+    ap.add_argument("--forcar", action="store_true", help="Ignora a trava de queda brusca de logins")
+    ap.add_argument("--mostrar-login", metavar="LOGIN", help="Mostra os atributos gerados para um login")
+    a = ap.parse_args()
+
+    cfg = configparser.ConfigParser(interpolation=None)
+    if not cfg.read(a.config, encoding="utf-8"):
+        sys.exit(f"Arquivo de configuração não encontrado: {a.config}")
+    for sec in ("ixc", "mysql", "politica", "huawei", "seguranca"):
+        if not cfg.has_section(sec):
+            cfg.add_section(sec)
+
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+        handlers=[logging.StreamHandler()] + (
+            [logging.FileHandler(cfg["seguranca"]["log"])] if cfg["seguranca"].get("log") else []))
+
+    # Evita duas execuções simultâneas (cron sobreposto)
+    trava = open(cfg["seguranca"].get("arquivo_trava", "/tmp/ixc-radius-sync.lock"), "w")
+    try:
+        fcntl.flock(trava, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log.warning("outra sincronização ainda está rodando; saindo")
+        return 0
+
+    conn = ph = None
+    if not (a.simular or a.mostrar_login):
+        try:
+            conn, ph = conectar_mysql(cfg) if not os.getenv("IXC_SYNC_TESTE_SQLITE") else _sqlite_teste()
+            contar_logins_atuais(conn)
+        except Exception as e:
+            log.error("não consegui acessar o banco local: %s — nada foi feito", e)
+            return 3
+
+    i = cfg["ixc"]
+    cli = IXCClient(i["host"], i["token"], verificar_ssl=not i.getboolean("ssl_inseguro", False),
+                    ip_origem=i.get("ip_origem") or None, rp=i.getint("registros_por_pagina", 1000))
+    t0 = time.time()
+    try:
+        logins = cli.listar_tudo("radusuarios")
+        planos = cli.listar_tudo("radgrupos")
+        contratos = cli.listar_tudo("cliente_contrato")
+    except IXCErro as e:
+        log.error("IXC indisponível ou resposta incompleta: %s — base local mantida como está", e)
+        return 1
+    log.info("baixados do IXC: %d logins, %d planos, %d contratos (%.1fs)",
+             len(logins), len(planos), len(contratos), time.time() - t0)
+
+    conv = Conversor(cfg)
+    estado, cont = conv.montar(logins, planos, contratos)
+    log.info("resultado: %(exportados)d liberados, %(bloqueados)d bloqueados, "
+             "%(ignorados_inativos)d inativos, %(ignorados_outros)d ignorados" % cont)
+    for n, msg in conv.avisos.values():
+        log.warning("%s: %d", msg, n)
+
+    if a.mostrar_login:
+        alvo = a.mostrar_login
+        grupos = [g for u, g, _ in estado["radusergroup"] if u == alvo]
+        print(f"radcheck:      {[(x[1], x[2], x[3] if x[1] != 'Cleartext-Password' else '***') for x in estado['radcheck'] if x[0] == alvo]}")
+        print(f"radreply:      {[x[1:] for x in estado['radreply'] if x[0] == alvo]}")
+        print(f"grupos:        {grupos}")
+        print(f"radgroupreply: {[x for x in estado['radgroupreply'] if x[0] in grupos]}")
+        return 0
+
+    novos = len({r[0] for r in estado["radcheck"] if r[1] == "Cleartext-Password"})
+    minimo = cfg["seguranca"].getint("minimo_logins", 100)
+    if novos < minimo:
+        log.error("só %d logins gerados (mínimo configurado: %d) — NÃO gravei nada", novos, minimo)
+        return 2
+
+    if a.simular:
+        log.info("simulação: gravaria %d radcheck, %d radreply, %d radusergroup, %d radgroupreply",
+                 *(len(estado[t]) for t in ("radcheck", "radreply", "radusergroup", "radgroupreply")))
+        return 0
+
+    atuais = contar_logins_atuais(conn)
+    queda_max = cfg["seguranca"].getfloat("queda_maxima_percentual", 10.0)
+    if atuais and not a.forcar and novos < atuais * (1 - queda_max / 100):
+        log.error("queda brusca de logins: %d na base local -> %d agora (limite %.0f%%). "
+                  "NÃO gravei nada. Confira o IXC e rode com --forcar se estiver correto.",
+                  atuais, novos, queda_max)
+        return 2
+
+    t1 = time.time()
+    try:
+        gravar(conn, ph, estado)
+    except Exception as e:
+        log.error("falha ao gravar no banco local (transação desfeita, base anterior mantida): %s", e)
+        return 3
+    log.info("base local atualizada: %d -> %d logins (%.1fs)", atuais, novos, time.time() - t1)
+    if cfg["seguranca"].get("arquivo_status"):
+        with open(cfg["seguranca"]["arquivo_status"], "w") as f:
+            f.write(f"{int(time.time())} {novos}\n")
+    return 0
+
+
+def _sqlite_teste():
+    """Só para testes locais (IXC_SYNC_TESTE_SQLITE=/caminho/banco.db)."""
+    import sqlite3
+    return sqlite3.connect(os.environ["IXC_SYNC_TESTE_SQLITE"]), "?"
+
+
+if __name__ == "__main__":
+    sys.exit(main())
