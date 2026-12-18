@@ -173,7 +173,7 @@ local, comente o bloco inteiro e deixe `mysql {` e a `}` final dele como estão:
 Ative o módulo:
 
 ```bash
-ln -s ../mods-available/sql /etc/freeradius/3.0/mods-enabled/sql
+ln -s /etc/freeradius/3.0/mods-available/sql /etc/freeradius/3.0/mods-enabled/sql
 ```
 
 Em `/etc/freeradius/3.0/sites-enabled/default`, as entradas `-sql` das seções
